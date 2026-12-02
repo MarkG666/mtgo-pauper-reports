@@ -7,6 +7,7 @@ import logging
 import re
 import time
 from collections import Counter
+from datetime import date, timedelta
 from pathlib import Path
 
 from .classify import classify_deck
@@ -25,7 +26,13 @@ from .overrides import (
     recompute_top8_dist_for_event,
     seed_aliases_from_csv,
 )
-from .parse_mtgo import extract_decklists_data, extract_listing_events, parse_event
+from .parse_mtgo import (
+    ListingEvent,
+    classify_event_type,
+    extract_decklists_data,
+    extract_listing_events,
+    parse_event,
+)
 from .paths import DB_PATH, ensure_dirs
 from .players import rebuild_player_event_results
 from .ingest_pending import (
@@ -48,6 +55,15 @@ SLUG_DATE_RE = re.compile(r"(20\d{2}-\d{2}-\d{2})")
 # 2 extras × ~45s keeps worst-case overhead small when complete events are skipped.
 INGEST_SAME_DAY_RETRIES = 2
 INGEST_RETRY_DELAY_SEC = 45.0
+
+# When mtgo.com monthly/filter listings drop recent Challenges (seen around
+# month rollover: Nov listing capped at 11-27 while 11-30 / 12-01 existed),
+# walk tournament ids forward from the newest known Challenge/Prelim.
+ID_SCAN_AHEAD = 80
+ID_SCAN_STALE_DAYS = 2
+ID_SCAN_PROBE_DELAY_SEC = 0.35
+# Placeholder path — MTGO resolves by trailing event id and returns decklists.data.
+ID_SCAN_PROBE_URL = "https://www.mtgo.com/decklist/pauper-challenge-32-1970-01-01{event_id}/"
 
 
 def event_id_from_slug(slug: str) -> str | None:
@@ -259,6 +275,153 @@ def _merge_listing_events(primary: list, extras: list) -> list:
     return out
 
 
+def _slug_holding_date(slug: str) -> date | None:
+    raw = slug_date_from_slug(slug)
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def _max_listing_event_id(events: list) -> int:
+    best = 0
+    for le in events:
+        eid = event_id_from_slug(getattr(le, "slug", "") or "")
+        if eid and eid.isdigit():
+            best = max(best, int(eid))
+    return best
+
+
+def _max_db_challenge_event_id(db_path: Path | None = None) -> int:
+    try:
+        with db_session(db_path or DB_PATH) as conn:
+            row = conn.execute(
+                """
+                SELECT MAX(CAST(id AS INTEGER)) AS m
+                FROM events
+                WHERE event_type IN ('challenge', 'preliminary')
+                  AND id GLOB '[0-9]*'
+                """
+            ).fetchone()
+    except Exception as exc:  # noqa: BLE001 — missing/uninitialized DB
+        logger.debug("max db challenge id unavailable: %s", exc)
+        return 0
+    if not row or row["m"] is None:
+        return 0
+    return int(row["m"])
+
+
+def listing_needs_id_scan(
+    listing_events: list,
+    *,
+    db_path: Path | None = None,
+    today: date | None = None,
+    stale_days: int = ID_SCAN_STALE_DAYS,
+) -> bool:
+    """True when filter/monthly listings look behind reality.
+
+    Triggers when the listing is empty, its newest holding date is older than
+    ``stale_days``, or it has no event id newer than the newest Challenge /
+    Preliminary already in the DB (month-rollover drop of late events).
+    """
+    from .report_daily import today_jst
+
+    today = today or today_jst()
+    if not listing_events:
+        return True
+
+    newest_holding: date | None = None
+    for le in listing_events:
+        hd = _slug_holding_date(getattr(le, "slug", "") or "")
+        if hd and (newest_holding is None or hd > newest_holding):
+            newest_holding = hd
+    if newest_holding is None:
+        return True
+    if (today - newest_holding).days >= stale_days:
+        return True
+
+    max_listing = _max_listing_event_id(listing_events)
+    max_db = _max_db_challenge_event_id(db_path)
+    if max_db and max_listing <= max_db:
+        return True
+    return False
+
+
+def listing_event_from_decklists_data(raw: dict) -> ListingEvent | None:
+    """Build a Challenge/Preliminary ``ListingEvent`` from embedded JSON."""
+    desc = str(raw.get("description") or "").strip()
+    fmt = str(raw.get("format") or "").strip()
+    eid = str(raw.get("event_id") or "").strip()
+    start = str(raw.get("starttime") or "").strip()
+    if not eid or not start or len(start) < 10:
+        return None
+    if fmt and fmt != "CPAUPER" and "pauper" not in desc.lower():
+        return None
+    et = classify_event_type(desc)
+    if not et:
+        return None
+    day = start[:10]
+    slug_body = re.sub(r"[^a-z0-9]+", "-", desc.lower()).strip("-")
+    if not slug_body.startswith("pauper-"):
+        return None
+    slug = f"{slug_body}-{day}{eid}"
+    url = f"https://www.mtgo.com/decklist/{slug}/"
+    return ListingEvent(slug=slug, url=url, event_type=et)
+
+
+def discover_pauper_events_by_id_scan(
+    *,
+    fetcher: MtgoFetcher,
+    start_after_id: int,
+    ahead: int = ID_SCAN_AHEAD,
+    probe_delay_sec: float = ID_SCAN_PROBE_DELAY_SEC,
+    known_ids: set[str] | None = None,
+) -> list[ListingEvent]:
+    """Probe successive MTGO tournament ids for Pauper Challenge/Prelim pages.
+
+    MTGO decklist URLs are largely keyed by trailing event id; a placeholder
+    path still returns ``window.MTGO.decklists.data`` for that id. Used when
+    public listings omit recent Pauper events.
+    """
+    if start_after_id <= 0 or ahead <= 0:
+        return []
+    known = known_ids or set()
+    found: list[ListingEvent] = []
+    prev_delay = fetcher.delay_sec
+    # Bound probe pacing separately from normal page fetches.
+    fetcher.delay_sec = max(0.0, float(probe_delay_sec))
+    try:
+        for eid in range(start_after_id + 1, start_after_id + ahead + 1):
+            sid = str(eid)
+            if sid in known:
+                continue
+            url = ID_SCAN_PROBE_URL.format(event_id=eid)
+            try:
+                html = fetcher.get_text(url)
+                raw = extract_decklists_data(html)
+            except Exception as exc:  # noqa: BLE001 — probe is best-effort
+                logger.debug("id-scan probe %s failed: %s", eid, exc)
+                continue
+            # Ensure the payload is actually this id (wrong paths can soft-serve others).
+            if str(raw.get("event_id") or "") != sid:
+                continue
+            le = listing_event_from_decklists_data(raw)
+            if le is None:
+                continue
+            logger.info(
+                "id-scan discovered %s (%s) via probe after listing gap",
+                le.slug,
+                le.event_type,
+            )
+            found.append(le)
+            known.add(sid)
+    finally:
+        fetcher.delay_sec = prev_delay
+    return found
+
+
 def _prune_pending_queues(db_path: Path | None = None) -> None:
     prune_stale()
     with db_session(db_path or DB_PATH) as conn:
@@ -385,6 +548,55 @@ def run_ingest(
                 listing_errors.append(f"monthly-{year:04d}-{month:02d}:{exc}")
                 logger.warning("monthly listing %04d-%02d failed: %s", year, month, exc)
 
+    id_scan_meta: dict = {
+        "triggered": False,
+        "start_after_id": 0,
+        "scanned_ahead": 0,
+        "found": [],
+    }
+    # ID-scan before lookback truncate so discoveries are not dropped when the
+    # public listing is stuck on older events.
+    if not offline_listing and listing_needs_id_scan(events, db_path=db_path):
+        max_listing = _max_listing_event_id(events)
+        max_db = _max_db_challenge_event_id(db_path)
+        start_after = max(max_listing, max_db)
+        id_scan_meta["triggered"] = True
+        id_scan_meta["start_after_id"] = start_after
+        id_scan_meta["scanned_ahead"] = ID_SCAN_AHEAD
+        logger.warning(
+            "listing looks stale/behind (events=%s max_listing_id=%s max_db_id=%s); "
+            "id-scan ahead=%s from %s",
+            len(events),
+            max_listing,
+            max_db,
+            ID_SCAN_AHEAD,
+            start_after,
+        )
+        known_ids: set[str] = set()
+        try:
+            with db_session(db_path or DB_PATH) as conn:
+                known_ids = {
+                    str(r["id"]) for r in conn.execute("SELECT id FROM events").fetchall()
+                }
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("id-scan known_ids unavailable: %s", exc)
+        scanned = discover_pauper_events_by_id_scan(
+            fetcher=fetcher,
+            start_after_id=start_after,
+            ahead=ID_SCAN_AHEAD,
+            known_ids=known_ids,
+        )
+        id_scan_meta["found"] = [le.slug for le in scanned]
+        if scanned:
+            logger.warning(
+                "id-scan recovered %s Pauper event(s) missing from listings: %s",
+                len(scanned),
+                id_scan_meta["found"],
+            )
+            events = _merge_listing_events(scanned, events)
+        else:
+            logger.info("id-scan found no new Pauper Challenge/Preliminary events")
+
     if lookback:
         events = events[:lookback]
     if max_events is not None:
@@ -399,6 +611,7 @@ def run_ingest(
         "skipped": [],
         "failed": [],
         "listing_errors": listing_errors,
+        "id_scan": id_scan_meta,
     }
     if listing_errors and not events:
         # Surface as a soft failure so cli can alert but still run catch-up.
@@ -412,6 +625,20 @@ def run_ingest(
         )
         logger.error(
             "listing produced zero events after errors; catch-up may still recover known days"
+        )
+    elif id_scan_meta["found"]:
+        # Ops signal: month-rollover / listing drop recovered via id-scan.
+        # Workflow continues (commit + Discord) even when run-daily exits 2.
+        summary["failed"].append(
+            {
+                "slug": "listing-id-scan",
+                "url": "https://www.mtgo.com/decklists?filter=Pauper",
+                "event_id": None,
+                "error": (
+                    "mtgo listing omitted recent Pauper events; "
+                    f"id-scan recovered: {', '.join(id_scan_meta['found'])}"
+                )[:500],
+            }
         )
 
     for le in events:
