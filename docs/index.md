@@ -9,6 +9,7 @@ Magic Online の Pauper Challenge / Preliminary 日次レポートです。
 
 | 開催日 | レポート |
 |---|---|
+| 2026-12-16 | [Pauper Challenge 16 — 2026-12-16（MTGO）](daily/2026-12-16.html) |
 | 2026-12-15 | [Pauper Challenge 16 — 2026-12-15（MTGO）](daily/2026-12-15.html) |
 | 2026-12-14 | [Pauper Challenge 32 — 2026-12-14（MTGO）](daily/2026-12-14.html) |
 | 2026-12-13 | [Pauper Challenge 32 — 2026-12-13（MTGO）](daily/2026-12-13.html) |
