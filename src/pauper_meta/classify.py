@@ -303,6 +303,28 @@ SIGNATURES: list[tuple[str, list[tuple[str, int]]]] = [
             ("Accumulated Knowledge", 2),
         ],
     ),
+    # Twiddle Storm (UG): Utopia Sprawl / Wild Growth / Fertile Ground / Overgrowth
+    # plus land-untap cyclers (Twitch, Vizier/View of Tumbling Sands, Esper Sojourners).
+    # Core gate required. Must beat Dimir Control (Brainstorm / Deep Analysis) and
+    # Gruul Ramp (Utopia Sprawl) for this shell; do not steal Control / Cycle Storm / Turbo Fog.
+    (
+        "Twiddle Storm",
+        [
+            ("Utopia Sprawl", 5),
+            ("Wild Growth", 5),
+            ("Fertile Ground", 4),
+            ("Overgrowth", 3),
+            ("Dawn's Reflection", 3),
+            ("Land Grant", 3),
+            ("Twitch", 5),
+            ("Vizier of Tumbling Sands", 5),
+            ("View of Tumbling Sands", 5),
+            ("Esper Sojourners", 4),
+            ("Make It So", 3),
+            ("Reaping the Graves", 2),
+            ("Stream of Thought", 2),
+        ],
+    ),
     # Ruby Storm (Kampo-style): Goblin Anarchomancer + Thornscape Familiar (~4+4),
     # Sandstone Needle / Hickory Woodlot, rituals + storm/cantrips.
     # Core gate in classify_deck avoids storage-land-only / generic red false positives.
@@ -1066,12 +1088,78 @@ def _resolve_hawk_family(counts: Counter[str], best_name: str, scores: list[tupl
     return best_name
 
 
+# Green land-aura ramp (mana, not Abundant Growth color-fixing).
+_TWIDDLE_RAMP = frozenset(
+    {
+        "Utopia Sprawl",
+        "Wild Growth",
+        "Fertile Ground",
+        "Overgrowth",
+        "Dawn's Reflection",
+        "New Horizons",
+        "Trace of Abundance",
+        "Market Festival",
+    }
+)
+# Cycling (or Twitch) that untaps lands. Snap is an untapper but not a cycler.
+_TWIDDLE_UNTAP_CYCLERS = frozenset(
+    {
+        "Twitch",
+        "View of Tumbling Sands",
+        "Vizier of Tumbling Sands",
+        "Esper Sojourners",
+    }
+)
+
+
+def _twiddle_ramp_count(counts: Counter[str]) -> int:
+    return sum(counts.get(name, 0) for name in _TWIDDLE_RAMP)
+
+
+def _twiddle_untap_count(counts: Counter[str]) -> int:
+    return sum(counts.get(name, 0) for name in _TWIDDLE_UNTAP_CYCLERS)
+
+
+def _is_twiddle_storm_core(counts: Counter[str]) -> bool:
+    """UG Twiddle Storm: green land-aura ramp plus land-untap cyclers.
+
+    Typical Challenge shell is Utopia Sprawl + Wild Growth + Fertile Ground
+    with Vizier of Tumbling Sands / Esper Sojourners (Twitch optional).
+    Requires both packages so Gruul Ramp / Elves (ramp only) and generic
+    Control (cantrips only) stay out.
+    """
+    return _twiddle_ramp_count(counts) >= 6 and _twiddle_untap_count(counts) >= 4
+
+
 def _is_ruby_storm_core(counts: Counter[str]) -> bool:
     """Anarchomancer + Thornscape Familiar package with Needle/Woodlot storage lands."""
     gob = counts.get("Goblin Anarchomancer", 0)
     thorn = counts.get("Thornscape Familiar", 0)
     lands = counts.get("Sandstone Needle", 0) + counts.get("Hickory Woodlot", 0)
     return gob >= 2 and thorn >= 2 and (gob + thorn) >= 6 and lands >= 4
+
+
+def _resolve_twiddle_storm(
+    counts: Counter[str], best_name: str, scores: list[tuple[str, int]]
+) -> str:
+    """Prefer Twiddle Storm when the UG ramp + land-untap cycler core is present.
+
+    Does **not** steal Turbo Fog / Cycle Storm / Tron when those cores (or a
+    higher Tron score) already won. Dimir Control / Gruul Ramp mislabels of
+    this shell are retargeted.
+    """
+    if _is_twiddle_storm_core(counts):
+        if best_name in ("Turbo Fog", "Cycle Storm", "Tron"):
+            return best_name
+        if _is_turbo_fog_core(counts) or _is_cycle_storm_core(counts):
+            return best_name
+        return "Twiddle Storm"
+    if best_name == "Twiddle Storm":
+        for name, score in scores:
+            if name != "Twiddle Storm" and score >= 8:
+                return name
+        return "Unknown"
+    return best_name
 
 
 def _resolve_ruby_storm(counts: Counter[str], best_name: str, scores: list[tuple[str, int]]) -> str:
@@ -1479,6 +1567,9 @@ def classify_deck(main: Counter[str] | dict[str, int]) -> Classification:
         # Hawk signature only counts when Glint Hawk is present (avoids WW false positives).
         if name == "Boros Hawk" and counts.get("Glint Hawk", 0) < 2:
             continue
+        # Twiddle Storm only scores with green land-aura ramp + land-untap cyclers.
+        if name == "Twiddle Storm" and not _is_twiddle_storm_core(counts):
+            continue
         # Ruby Storm only scores with the dual-creature + storage-land core.
         if name == "Ruby Storm" and not _is_ruby_storm_core(counts):
             continue
@@ -1508,6 +1599,15 @@ def classify_deck(main: Counter[str] | dict[str, int]) -> Classification:
             name = _hawk_variant_name(counts)
             hawk_score = next((s for n, s in scores if n == "Boros Hawk"), 0)
             return Classification(archetype=name, score=max(hawk_score, 8), runners_up=scores[:3])
+        if _is_twiddle_storm_core(counts) and not (
+            _is_turbo_fog_core(counts) or _is_cycle_storm_core(counts)
+        ):
+            twiddle_score = next((s for n, s in scores if n == "Twiddle Storm"), 0)
+            return Classification(
+                archetype="Twiddle Storm",
+                score=max(twiddle_score, 8),
+                runners_up=scores[:3],
+            )
         if _is_ruby_storm_core(counts):
             ruby_score = next((s for n, s in scores if n == "Ruby Storm"), 0)
             return Classification(
@@ -1562,6 +1662,8 @@ def classify_deck(main: Counter[str] | dict[str, int]) -> Classification:
     # Fog mill before Cycle Storm so MoP shells never stay as cycling combo.
     best_name = _resolve_turbo_fog(counts, best_name, scores)
     best_name = _resolve_cycle_storm(counts, best_name, scores)
+    # After Fog/Cycle so a true MoP mill or Petal combo is not renamed Twiddle.
+    best_name = _resolve_twiddle_storm(counts, best_name, scores)
     best_name = _resolve_faeries_family(counts, best_name, scores)
     # After Faeries demotion may land on Affinity signature — apply color name / core gate.
     best_name = _resolve_affinity_family(counts, best_name, scores)
