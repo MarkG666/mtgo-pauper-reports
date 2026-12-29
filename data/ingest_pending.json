@@ -1,12 +1,1 @@
-[
-  {
-    "event_id": "12863285",
-    "slug": "pauper-challenge-32-2026-12-2712863285",
-    "url": "https://www.mtgo.com/decklist/pauper-challenge-32-2026-12-2712863285/",
-    "event_type": "challenge",
-    "first_failed_at": "2026-12-28T02:48:52+00:00",
-    "last_failed_at": "2026-12-28T02:55:05+00:00",
-    "last_error": "window.MTGO.decklists.data not found in HTML",
-    "attempts": 3
-  }
-]
+[]
