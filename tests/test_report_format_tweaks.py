@@ -242,7 +242,7 @@ class PlayerNameEscapeTests(unittest.TestCase):
                             "準優勝",
                             2,
                             "_blaze66",
-                            "Jund Affinity",
+                            "Jund Wildfire",
                             "__Noob__（Broodscale Combo）",
                             "https://www.mtgo.com/decklist/x/#deck__blaze66",
                         ),

@@ -122,7 +122,9 @@ def correct_color_named_archetype(archetype: str, counts: Counter[str]) -> str |
     elif name in _HAWK_FAMILY or (_is_hawk_core(counts) and "Hawk" in name):
         if _is_hawk_core(counts):
             corrected = _hawk_variant_name(counts)
-    elif _is_affinity_name(name) or (_is_affinity_core(counts) and "Affinity" in name):
+    elif _is_affinity_name(name) or (
+        _is_affinity_core(counts) and ("Affinity" in name or name == "Jund Wildfire")
+    ):
         if _is_affinity_core(counts):
             corrected = _affinity_variant_name(counts)
     elif _is_madness_name(name) or (_is_madness_core(counts) and "Madness" in name):
@@ -189,6 +191,7 @@ def audit_and_correct_event_decks(
                 or "Ephemerate" in current
                 or "Madness" in current
                 or "Affinity" in current
+                or current == "Jund Wildfire"
             ):
                 continue
         counts = _mainboard_counts(conn, row["id"])

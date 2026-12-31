@@ -4,6 +4,14 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+from datetime import date, datetime
+
+from .bans import (
+    archetype_banned_on,
+    card_banned_on,
+    list_contains_banned_defining_card,
+    parse_event_date,
+)
 
 # (canonical_name, weight, signature_cards)
 # Weights are additive; highest score wins. Ties → first listed among max.
@@ -170,9 +178,15 @@ SIGNATURES: list[tuple[str, list[tuple[str, int]]]] = [
             ("Thought Scour", 2),
         ],
     ),
+    # Broodscale Combo is the Sadistic Glee + Basking Broodscale deck.
+    # Basking Broodscale has been banned since 2025-03-31, so this signature
+    # must not win on or after that date. The old weights (Wellspring /
+    # Chrysalis / Dispute) were matching post-ban Jund Wildfire and Gardens.
     (
         "Broodscale Combo",
         [
+            ("Basking Broodscale", 6),
+            ("Sadistic Glee", 5),
             ("Malevolent Rumble", 3),
             ("Writhing Chrysalis", 4),
             ("Implement of Combustion", 3),
@@ -815,7 +829,7 @@ _AFFINITY_GREEN_SPLASH = frozenset(
 # WUBRG letter → Affinity display name (missing key → "{letters} Affinity").
 _AFFINITY_COLOR_NAMES: dict[str, str] = {
     "UBR": "Grixis Affinity",
-    "BRG": "Jund Affinity",
+    "BRG": "Jund Wildfire",
     "UB": "Dimir Affinity",
     "BR": "Rakdos Affinity",
     "WUB": "Esper Affinity",
@@ -1323,6 +1337,30 @@ def _is_affinity_core(counts: Counter[str]) -> bool:
         )
     ):
         return True
+    # Jund Wildfire / post-Dispute sac Affinity sometimes cuts Familiar or
+    # Wellspring. Bridges plus Chrysalis or Wildfire, with a Familiar or sac
+    # outlet, is still Affinity — not Gruul Ramp and not banned Broodscale.
+    wildfire_payoff = (
+        counts.get("Writhing Chrysalis", 0) >= 3
+        or counts.get("Cleansing Wildfire", 0) >= 3
+    )
+    sac_outlet = (
+        familiar >= 3
+        or counts.get("Ichor Wellspring", 0) >= 2
+        or counts.get("Fanatical Offering", 0) >= 3
+        or (
+            counts.get("Krark-Clan Shaman", 0) >= 1
+            and counts.get("Makeshift Munitions", 0) >= 1
+        )
+    )
+    if (
+        lands >= 4
+        and counts.get("Glint Hawk", 0) < 2
+        and sum(counts.get(name, 0) for name in _CAW_GATE_LANDS) < 3
+        and wildfire_payoff
+        and sac_outlet
+    ):
+        return True
     return False
 
 
@@ -1355,6 +1393,15 @@ def _affinity_variant_name(counts: Counter[str]) -> str:
 
 def _resolve_affinity_family(counts: Counter[str], best_name: str, scores: list[tuple[str, int]]) -> str:
     """Color-split Affinity when the signature already won (do not steal Broodscale etc.)."""
+    if _is_affinity_core(counts) and best_name in (
+        "Gruul Ramp",
+        "Broodscale Combo",
+        "Unknown",
+        "BG Gardens",
+    ):
+        # Wildfire / Chrysalis artifact shells that lost the signature race.
+        if not _is_gardens_core(counts):
+            return _affinity_variant_name(counts)
     if not _is_affinity_name(best_name):
         return best_name
     if _is_affinity_core(counts):
@@ -1560,10 +1607,88 @@ def _resolve_control_family(
     return _control_variant_name(counts)
 
 
-def classify_deck(main: Counter[str] | dict[str, int]) -> Classification:
+def _is_gardens_core(counts: Counter[str]) -> bool:
+    """BG Gardens sac shell: Khalni Garden plus Wellspring/Offering and black removal.
+
+    The old Gardens signature only scored Cuombajj / Crypt Rats / Shinobi, so
+    current Garden lists with Cast Down and Troll fell through to Broodscale
+    Combo or Unknown. Do not steal Spy, Turbo Fog, Terror, Faeries, or a real
+    Affinity artifact-land core.
+    """
+    if counts.get("Khalni Garden", 0) < 3:
+        return False
+    if counts.get("Balustrade Spy", 0) > 0 or counts.get("Dread Return", 0) > 0:
+        return False
+    if counts.get("Moment's Peace", 0) >= 3:
+        return False
+    if counts.get("Spellstutter Sprite", 0) >= 2 or counts.get("Tolarian Terror", 0) >= 2:
+        return False
+    if _is_affinity_core(counts):
+        return False
+    sac = counts.get("Ichor Wellspring", 0) >= 3 or counts.get("Fanatical Offering", 0) >= 3
+    removal = (
+        counts.get("Cast Down", 0)
+        + counts.get("Defile", 0)
+        + counts.get("Chainer's Edict", 0)
+        + counts.get("Doom Blade", 0)
+    ) >= 2
+    # BG Gardens is a black-green name. A red splash is a different deck.
+    red_splash = any(
+        counts.get(card, 0) > 0
+        for card in (
+            "Writhing Chrysalis",
+            "Cleansing Wildfire",
+            "Galvanic Blast",
+            "Lightning Bolt",
+            "Krark-Clan Shaman",
+            "Makeshift Munitions",
+            "Cast into the Fire",
+            "Breath Weapon",
+            "Skred",
+            "Pyroblast",
+        )
+    )
+    return sac and removal and not red_splash
+
+
+def _resolve_gardens(counts: Counter[str], best_name: str) -> str:
+    """Keep clear Khalni Garden sac shells on the existing BG Gardens label."""
+    if not _is_gardens_core(counts):
+        return best_name
+    if best_name in (
+        "Spy Combo",
+        "Turbo Fog",
+        "Cycle Storm",
+        "Tron",
+        "Elves",
+        "Walls Combo",
+    ):
+        return best_name
+    if best_name in _TERROR_FAMILY or best_name in _FAERIES_FAMILY:
+        return best_name
+    if _is_affinity_name(best_name) and _is_affinity_core(counts):
+        return best_name
+    return "BG Gardens"
+
+
+def classify_deck(
+    main: Counter[str] | dict[str, int],
+    *,
+    event_date: date | datetime | str | None = None,
+) -> Classification:
     counts = Counter(main)
+    day = parse_event_date(event_date)
     scores: list[tuple[str, int]] = []
     for name, sigs in SIGNATURES:
+        # Banned defining cards cannot win on or after the ban date, and a
+        # stored list that still contains the banned card is not published
+        # as that archetype.
+        if archetype_banned_on(name, day) or list_contains_banned_defining_card(
+            name, counts, day
+        ):
+            continue
+        if name == "Broodscale Combo" and counts.get("Basking Broodscale", 0) < 1:
+            continue
         # Hawk signature only counts when Glint Hawk is present (avoids WW false positives).
         if name == "Boros Hawk" and counts.get("Glint Hawk", 0) < 2:
             continue
@@ -1587,6 +1712,8 @@ def classify_deck(main: Counter[str] | dict[str, int]) -> Classification:
             continue
         score = 0
         for card, weight in sigs:
+            if card_banned_on(card, day):
+                continue
             qty = counts.get(card, 0)
             if qty > 0:
                 score += weight * min(qty, 4)
@@ -1643,6 +1770,8 @@ def classify_deck(main: Counter[str] | dict[str, int]) -> Classification:
             name = _madness_variant_name(counts)
             mad_score = next((s for n, s in scores if _is_madness_name(n)), 0)
             return Classification(archetype=name, score=max(mad_score, 8), runners_up=scores[:3])
+        if _is_gardens_core(counts):
+            return Classification(archetype="BG Gardens", score=8, runners_up=scores[:3])
         return Classification(archetype="Unknown", score=scores[0][1] if scores else 0, runners_up=scores[:3])
     best_name, best_score = scores[0]
     # Promote Sprite packages that scored as Control/Terror into Faeries family
@@ -1671,16 +1800,33 @@ def classify_deck(main: Counter[str] | dict[str, int]) -> Classification:
     best_name = _resolve_boros_tribe(counts, best_name, scores)
     best_name = _resolve_caw_gates(counts, best_name, scores)
     best_name = _resolve_madness_family(counts, best_name, scores)
+    # Madness demotion can land on a weak Affinity signature; re-check the core.
+    best_name = _resolve_affinity_family(counts, best_name, scores)
     best_name = _resolve_ephemerate_family(counts, best_name, scores)
     best_name = _resolve_terror_family(counts, best_name, scores)
     # Control last among color-split families so Ephemerate/Faeries steals win first.
     best_name = _resolve_control_family(counts, best_name, scores)
+    best_name = _resolve_gardens(counts, best_name)
+    # Final ban gate: never publish a banned-card archetype after its ban date.
+    if archetype_banned_on(best_name, day) or list_contains_banned_defining_card(
+        best_name, counts, day
+    ):
+        for name, score in scores:
+            if name != best_name and score >= 8 and not archetype_banned_on(name, day):
+                best_name = name
+                break
+        else:
+            best_name = "Unknown"
     return Classification(archetype=best_name, score=best_score, runners_up=scores[1:4])
 
 
-def classify_from_card_rows(card_rows: list[dict]) -> str:
+def classify_from_card_rows(
+    card_rows: list[dict],
+    *,
+    event_date: date | datetime | str | None = None,
+) -> str:
     main: Counter[str] = Counter()
     for row in card_rows:
         if row.get("board") == "main":
             main[row["name"]] += int(row.get("qty") or 0)
-    return classify_deck(main).archetype
+    return classify_deck(main, event_date=event_date).archetype

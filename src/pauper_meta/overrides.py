@@ -194,6 +194,8 @@ def migrate_renamed_autos(conn: sqlite3.Connection) -> int:
         # Interim: Glitters → Boros Hawk; reclassify_all_autos applies Mardu/Jeskai/4c.
         "Glitters": "Boros Hawk",
         "Glitter": "Boros Hawk",
+        # Display name chosen 2026-12-31 for the BRG Familiar / Wildfire shell.
+        "Jund Affinity": "Jund Wildfire",
     }
     n = 0
     for old, new in renames.items():
@@ -210,13 +212,20 @@ def reclassify_all_autos(conn: sqlite3.Connection) -> int:
     from .classify import classify_from_card_rows
 
     n = 0
-    for row in conn.execute("SELECT id FROM decks").fetchall():
+    for row in conn.execute(
+        """
+        SELECT d.id AS id, e.start_time AS start_time
+        FROM decks d
+        JOIN events e ON e.id = d.event_id
+        """
+    ).fetchall():
         cards = conn.execute(
             "SELECT name, qty, board FROM cards WHERE deck_id = ?",
             (row["id"],),
         ).fetchall()
         arch = classify_from_card_rows(
-            [{"name": r["name"], "qty": r["qty"], "board": r["board"]} for r in cards]
+            [{"name": r["name"], "qty": r["qty"], "board": r["board"]} for r in cards],
+            event_date=row["start_time"],
         )
         conn.execute("UPDATE decks SET archetype_auto = ? WHERE id = ?", (arch, row["id"]))
         n += 1
