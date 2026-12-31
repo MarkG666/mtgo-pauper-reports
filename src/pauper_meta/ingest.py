@@ -174,7 +174,7 @@ def ingest_event_html(
         cards_rows = []
         for d in parsed.decks:
             main = Counter({c.name: c.qty for c in d.cards if c.board == "main"})
-            arch = classify_deck(main).archetype
+            arch = classify_deck(main, event_date=parsed.start_time).archetype
             color_id = color_identity_from_cards(
                 [
                     {
