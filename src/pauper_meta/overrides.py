@@ -194,6 +194,8 @@ def migrate_renamed_autos(conn: sqlite3.Connection) -> int:
         # Interim: Glitters → Boros Hawk; reclassify_all_autos applies Mardu/Jeskai/4c.
         "Glitters": "Boros Hawk",
         "Glitter": "Boros Hawk",
+        # Display name chosen 2026-12-31 for the BRG Familiar / Wildfire shell.
+        "Jund Affinity": "Jund Wildfire",
     }
     n = 0
     for old, new in renames.items():

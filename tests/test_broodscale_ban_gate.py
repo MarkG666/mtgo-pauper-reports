@@ -63,7 +63,7 @@ def test_owl1013_third_place_is_jund_affinity_not_broodscale() -> None:
     result = classify_deck(_owl1013_jund_wildfire(), event_date="2026-12-30")
     assert result.archetype != "Broodscale Combo"
     assert result.archetype != "Jund Control"
-    assert result.archetype == "Jund Affinity"
+    assert result.archetype == "Jund Wildfire"
 
 
 def test_postban_list_with_broodscale_is_not_published_as_combo() -> None:

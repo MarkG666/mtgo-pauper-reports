@@ -829,7 +829,7 @@ _AFFINITY_GREEN_SPLASH = frozenset(
 # WUBRG letter → Affinity display name (missing key → "{letters} Affinity").
 _AFFINITY_COLOR_NAMES: dict[str, str] = {
     "UBR": "Grixis Affinity",
-    "BRG": "Jund Affinity",
+    "BRG": "Jund Wildfire",
     "UB": "Dimir Affinity",
     "BR": "Rakdos Affinity",
     "WUB": "Esper Affinity",
